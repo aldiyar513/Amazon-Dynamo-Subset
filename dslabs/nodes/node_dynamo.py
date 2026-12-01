@@ -245,6 +245,7 @@ class NodeDynamo:
                     "value": msg["value"],
                     "clock": msg["clock"].copy(),
                 }
+                self.save_store()
             else:
                 self.receive(msg["key"], msg["value"], msg["clock"])
             self.transport.send(msg["coordinator"], {"type": "ack", "request_id": msg["request_id"], "node_id": self.node_id})
@@ -306,6 +307,9 @@ class NodeDynamo:
             hint = self.hints.get(hint_id)
             if hint is not None and sender == hint["home"]:
                 del self.hints[hint_id]
+                self.save_store()
+        elif msg["type"] == "read_repair":
+            self.receive(msg["key"], msg["value"], msg["clock"])
         else:
             raise ValueError(f"Unknown message type in {msg!r}")
         
@@ -320,7 +324,6 @@ class NodeDynamo:
             del self.pending_reads[request_id]
             self.pending_read_keys.pop(request_id, None)
             self.timed_out_reads.add(request_id)
-            self.timed_out_reads.add(request_id)
 
     # What the trace and diagrams show as this node's state
     def brief_state(self) -> dict[str, Any]:
@@ -329,7 +332,7 @@ class NodeDynamo:
         # Write to the store path to the file as well 
         if self.storage_path:
             with open(self.storage_path, "w", encoding="utf-8") as f:
-                json.dump({ "store": self.store, "versions": self.versions,}, f)
+                json.dump({ "store": self.store, "versions": self.versions, "hints": self.hints}, f)
         else: 
             return 
     def load_store(self) -> None:
@@ -338,6 +341,7 @@ class NodeDynamo:
             try:
                 with open(self.storage_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                    self.hints = data.get("hints", {})
                     self.store = data["store"]
                     self.versions = {
                         key: [(value, clock) for value, clock in siblings]
