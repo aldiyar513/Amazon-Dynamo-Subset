@@ -41,6 +41,7 @@ class NodeDynamo:
 
     # Reading Writes 
     read_quorum: int = 2
+    pending_read_keys: dict[str, str] = field(default_factory=dict)
     pending_reads: dict[str, dict[str, Any]] = field(default_factory=dict)
     completed_reads: dict[str, list[tuple[Any, dict[str, int]]]] = field(default_factory=dict)
 
@@ -92,28 +93,32 @@ class NodeDynamo:
         self.request_counter += 1
         request_id = f"{self.node_id}:{self.request_counter}"
         replicas = select_replicas(key, self.ring, self.replication_factor)
-        self.pending_reads[request_id] = {}
+
+        responses = {}
+        self.pending_reads[request_id] = responses
 
         if self.node_id in replicas:
-            self.pending_reads[request_id][self.node_id] = (
-                self.versions.get(key, []).copy()
-            )
-        self.pending_reads[request_id] = {
-                self.node_id: self.versions.get(key, []).copy()
-            }
+            responses[self.node_id] = self.versions.get(key, []).copy()
+
+        if len(responses) >= self.read_quorum:
+            self.completed_reads[request_id] = self._merge_read_versions(responses)
+            del self.pending_reads[request_id]
+            return request_id
+
+        self.pending_read_keys[request_id] = key
         self.scheduler.call_later(
             self.read_timeout_ms,
             lambda: self.on_read_timeout(request_id),
         )
-        # if we need only one node to confirm 
-        if len(self.pending_reads[request_id]) >= self.read_quorum:
-            self.completed_reads[request_id] = self._merge_read_versions(self.pending_reads[request_id])
-            del self.pending_reads[request_id]
-
-        # Send read requests to peers
         for peer in replicas:
             if peer != self.node_id:
-                self.transport.send(peer, {"type": "read", "key": key, "request_id": request_id, "coordinator": self.node_id})
+                self.transport.send(peer, {
+                    "type": "read",
+                    "key": key,
+                    "request_id": request_id,
+                    "coordinator": self.node_id,
+                })
+
         return request_id
 
     # Node internals
@@ -191,7 +196,20 @@ class NodeDynamo:
         self.log.append((key, value))
         self.save_store()
 
+    def _find_read_repairs(self, responses, merged_versions):
+        repairs = []
 
+        for node_id, versions in responses.items():
+            for value, clock in merged_versions:
+                already_covered = any(
+                    compare_clocks(replica_clock, clock) in ("equal", "after")
+                    for _, replica_clock in versions
+                )
+
+                if not already_covered:
+                    repairs.append((node_id, value, clock))
+
+        return repairs
     def _merge_read_versions(self, responses: dict[str, list[tuple[Any, dict[str, int]]]]) -> list[tuple[Any, dict[str, int]]]:
         survivors: list[tuple[Any, dict[str, int]]] = []
         for versions in responses.values():
@@ -248,8 +266,23 @@ class NodeDynamo:
                 responses[msg["node_id"]] = msg["value"]
 
                 if len(responses) >= self.read_quorum:
-                    self.completed_reads[request_id] = self._merge_read_versions(responses)
+                    merged = self._merge_read_versions(responses)
+                    self.completed_reads[request_id] = merged
+                    key = self.pending_read_keys.pop(request_id)
                     del self.pending_reads[request_id]
+
+                    for node_id, value, clock in self._find_read_repairs(
+                        responses, merged
+                    ):
+                        if node_id == self.node_id:
+                            self.receive(key, value, clock)
+                        else:
+                            self.transport.send(node_id, {
+                                "type": "read_repair",
+                                "key": key,
+                                "value": value,
+                                "clock": clock,
+                            })
         elif msg["type"] == "gossip":
             self.known_members.update(msg["members"])
         elif msg["type"] == "sync":
@@ -285,6 +318,8 @@ class NodeDynamo:
     def on_read_timeout(self, request_id: str) -> None:
         if request_id in self.pending_reads:
             del self.pending_reads[request_id]
+            self.pending_read_keys.pop(request_id, None)
+            self.timed_out_reads.add(request_id)
             self.timed_out_reads.add(request_id)
 
     # What the trace and diagrams show as this node's state
