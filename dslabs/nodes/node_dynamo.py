@@ -62,6 +62,9 @@ class NodeDynamo:
     replication_factor: int = 3
     issued_write_counters: dict[str, int] = field(default_factory=dict)
 
+    sync_interval_ms: int = 2_000
+    sync_peer_index: int = field(default=0, init=False)
+
     # Client-facing API
     def client_put(self, key: str, value: Any, context: list[dict[str, int]] | None = None) -> str:
         self.request_counter += 1
@@ -165,6 +168,23 @@ class NodeDynamo:
                 used_fallbacks.add(fallback)
 
             self.transport.send(recipient, msg)
+    
+    def on_sync_tick(self) -> None:
+        peers = sorted({node_id for _, node_id in self.ring} - {self.node_id})
+
+        if peers:
+            peer = peers[self.sync_peer_index % len(peers)]
+            self.sync_peer_index += 1
+
+            summary = self._build_sync_summary(peer)
+            if summary:
+                self.transport.send(peer, {
+                    "type": "sync_summary",
+                    "summary": summary,
+                })
+
+        self.scheduler.call_later(self.sync_interval_ms, self.on_sync_tick)
+
     def _build_sync_summary(self, peer_id: str) -> dict[str, list[dict[str, int]]]:
         summary = {}
 
@@ -344,6 +364,40 @@ class NodeDynamo:
                     "type": "sync_request",
                     "missing": missing,
                 })
+        elif msg["type"] == "sync_request":
+            if sender is None:
+                return
+
+            updates = {}
+            for key, requested_clocks in msg["missing"].items():
+                replicas = select_replicas(key, self.ring, self.replication_factor)
+                if self.node_id not in replicas or sender not in replicas:
+                    continue
+
+                for value, clock in self.versions.get(key, []):
+                    if any(
+                        compare_clocks(clock, requested) == "equal"
+                        for requested in requested_clocks
+                    ):
+                        updates.setdefault(key, []).append((value, clock.copy()))
+
+            if updates:
+                self.transport.send(sender, {
+                    "type": "sync_update",
+                    "updates": updates,
+                })
+
+        elif msg["type"] == "sync_update":
+            if sender is None:
+                return
+
+            for key, versions in msg["updates"].items():
+                replicas = select_replicas(key, self.ring, self.replication_factor)
+                if self.node_id not in replicas or sender not in replicas:
+                    continue
+
+                for value, clock in versions:
+                    self.receive(key, value, clock)
         else:
             raise ValueError(f"Unknown message type in {msg!r}")
         
@@ -447,3 +501,4 @@ class NodeDynamo:
         node_ids = set(self.peers)
         node_ids.add(self.node_id)
         self.ring = build_ring(list(node_ids))
+        self.scheduler.call_later(self.sync_interval_ms, self.on_sync_tick)
