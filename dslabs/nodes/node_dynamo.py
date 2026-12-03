@@ -165,6 +165,16 @@ class NodeDynamo:
                 used_fallbacks.add(fallback)
 
             self.transport.send(recipient, msg)
+    def _build_sync_summary(self, peer_id: str) -> dict[str, list[dict[str, int]]]:
+        summary = {}
+
+        for key, versions in self.versions.items():
+            replicas = select_replicas(key, self.ring, self.replication_factor)
+            if self.node_id in replicas and peer_id in replicas:
+                summary[key] = [clock.copy() for _, clock in versions]
+
+        return summary
+    
     def sync_with(self, peer: str) -> None:
         self.transport.send(peer, {
             "type": "sync",
@@ -310,6 +320,30 @@ class NodeDynamo:
                 self.save_store()
         elif msg["type"] == "read_repair":
             self.receive(msg["key"], msg["value"], msg["clock"])
+        
+        elif msg["type"] == "sync_summary":
+            if sender is None:
+                return
+            missing = {}
+            for key, advertised_clocks in msg["summary"].items():
+                replicas = select_replicas(key, self.ring, self.replication_factor)
+                if self.node_id not in replicas or sender not in replicas:
+                    continue
+
+                local_versions = self.versions.get(key, [])
+                for remote_clock in advertised_clocks:
+                    already_covered = any(
+                        compare_clocks(local_clock, remote_clock) in ("equal", "after")
+                        for _, local_clock in local_versions
+                    )
+                    if not already_covered:
+                        missing.setdefault(key, []).append(remote_clock)
+
+            if missing:
+                self.transport.send(sender, {
+                    "type": "sync_request",
+                    "missing": missing,
+                })
         else:
             raise ValueError(f"Unknown message type in {msg!r}")
         
